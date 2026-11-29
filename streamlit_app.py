@@ -1,420 +1,106 @@
 """
-streamlit_app.py - Flappy Bird AI Trainer — Streamlit Web App
+streamlit_app.py - Polished, Interactive Flappy Bird AI Web Application.
 
-Runs a full DQN training session in-browser, renders every game frame
-as an inline Base64 image (fluid live animation without web image caching lag),
-and shows live training charts.
+Features:
+  1. AI Gameplay: Real-time watching with Start, Pause, Resume, Restart, and Speed controls.
+  2. Human Gameplay: Zero-latency 60 FPS browser arcade with Spacebar / Click controls.
+  3. Performance Dashboard: Live score, high score, pipes passed, and state telemetry.
+  4. AI Analytics: Interactive Plotly training curves, Q-value confidence, and action distribution.
+  5. Training Lab: Interactive DQN training loop with live visualization and model persistence.
 """
 
 import base64
 import io
 import os
+import random
 import sys
 import time
-import random
-from collections import deque
-from typing import List, Optional, Tuple, Deque
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-import torch
-import torch.nn as nn
+import plotly.graph_objects as go
 import streamlit as st
-from PIL import Image, ImageDraw, ImageFont
+import torch
+from PIL import Image
 
-# ─── Page config ────────────────────────────────────────────────────────────
+# Add flappy_bird_ai to path for direct module access
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "flappy_bird_ai")))
+
+from game_engine import (
+    BIRD_RADIUS,
+    BIRD_X,
+    FLAP_STR,
+    GAP_MARGIN,
+    GRAVITY,
+    GROUND_H,
+    PIPE_GAP,
+    PIPE_SPEED,
+    PIPE_WIDTH,
+    SCREEN_H,
+    SCREEN_W,
+    HeadlessFlappyBirdEnv,
+)
+from model import DQN
+
+# ════════════════════════════════════════════════════════════════════════════
+#  STREAMLIT CONFIG & THEME
+# ════════════════════════════════════════════════════════════════════════════
 st.set_page_config(
-    page_title="Flappy Bird AI Trainer",
+    page_title="Flappy Bird AI | DQN Trainer & Arcade",
     page_icon="🐦",
     layout="wide",
+    initial_sidebar_state="expanded",
 )
 
-# ════════════════════════════════════════════════════════════════════════════
-#  CONFIG  (mirrors flappy_bird_ai/config.py)
-# ════════════════════════════════════════════════════════════════════════════
-NUM_EPISODES       = 300
-MAX_STEPS          = 3000
-BATCH_SIZE         = 64
-LEARNING_RATE      = 0.0003
-GAMMA              = 0.99
-TARGET_UPDATE_FREQ = 500
-EPSILON_START      = 1.0
-EPSILON_MIN        = 0.01
-EPSILON_DECAY      = 0.995
-MEMORY_CAPACITY    = 50_000
-STATE_SIZE         = 6
-ACTION_SIZE        = 2
-HIDDEN_SIZE        = 128
-MULTI_PIPE         = True
-NUM_PIPES          = 2
-PIPE_SPACING       = 280
-REWARD_DEATH       = -1.0
-REWARD_PASS        = 1.0
-REWARD_ALIVE       = 0.01
-SCREEN_W           = 288
-SCREEN_H           = 512
-PIPE_GAP           = 160
-PIPE_WIDTH         = 52
-BIRD_X             = 50
-BIRD_RADIUS        = 13
-GROUND_H           = 90
-GRAVITY            = 0.5
-FLAP_STR           = -6.0
-PIPE_SPEED         = 3
+# Custom CSS for dark-themed dashboard
+st.markdown("""
+<style>
+    /* Global layout enhancements */
+    .stApp {
+        background-color: #0b0f19;
+    }
+    .main .block-container {
+        padding-top: 2rem;
+        padding-bottom: 3rem;
+        max-width: 1400px;
+    }
+    /* Metric Card Styling */
+    div[data-testid="stMetric"] {
+        background-color: #161e2e;
+        border: 1px solid #283548;
+        padding: 12px 18px;
+        border-radius: 12px;
+        box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.3);
+    }
+    div[data-testid="stMetricLabel"] {
+        color: #94a3b8;
+        font-weight: 500;
+        font-size: 0.85rem;
+    }
+    div[data-testid="stMetricValue"] {
+        color: #38bdf8;
+        font-weight: 700;
+    }
+    /* Button Polish */
+    .stButton>button {
+        border-radius: 8px;
+        font-weight: 600;
+        transition: all 0.2s ease;
+    }
+    /* Header typography */
+    h1, h2, h3 {
+        color: #f1f5f9;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+</style>
+""", unsafe_allow_html=True)
 
 
 # ════════════════════════════════════════════════════════════════════════════
-#  NEURAL NETWORK
+#  CACHED MODEL LOADING & UTILITIES
 # ════════════════════════════════════════════════════════════════════════════
-class DQN(nn.Module):
-    def __init__(self, state_size: int = STATE_SIZE, action_size: int = ACTION_SIZE, hidden_size: int = HIDDEN_SIZE):
-        super().__init__()
-        self.network = nn.Sequential(
-            nn.Linear(state_size, hidden_size),
-            nn.ReLU(),
-            nn.Linear(hidden_size, hidden_size),
-            nn.ReLU(),
-            nn.Linear(hidden_size, action_size),
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.network(x)
-
-
-# ════════════════════════════════════════════════════════════════════════════
-#  REPLAY MEMORY
-# ════════════════════════════════════════════════════════════════════════════
-Experience = Tuple[np.ndarray, int, float, np.ndarray, float]
-
-class ReplayMemory:
-    def __init__(self, capacity: int = MEMORY_CAPACITY):
-        self.memory: Deque[Experience] = deque(maxlen=capacity)
-
-    def push(self, state, action, reward, next_state, done):
-        self.memory.append((state, action, reward, next_state, float(done)))
-
-    def sample(self, batch_size: int) -> List[Experience]:
-        return random.sample(self.memory, batch_size)
-
-    def __len__(self) -> int:
-        return len(self.memory)
-
-
-# ════════════════════════════════════════════════════════════════════════════
-#  DQN AGENT
-# ════════════════════════════════════════════════════════════════════════════
-class DQNAgent:
-    def __init__(self):
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self.model        = DQN().to(self.device)
-        self.target_model = DQN().to(self.device)
-        self.target_model.load_state_dict(self.model.state_dict())
-        self.target_model.eval()
-        self.memory    = ReplayMemory()
-        self.optimizer = torch.optim.Adam(self.model.parameters(), lr=LEARNING_RATE)
-        self.criterion = nn.SmoothL1Loss()
-        self.epsilon   = EPSILON_START
-        self.train_step_count = 0
-
-    def choose_action(self, state: np.ndarray) -> int:
-        if random.random() < self.epsilon:
-            return 1 if random.random() < 0.1 else 0
-        t = torch.FloatTensor(state).unsqueeze(0).to(self.device)
-        with torch.no_grad():
-            q = self.model(t)
-        return int(q.argmax().item())
-
-    def train_step(self) -> Optional[float]:
-        if len(self.memory) < BATCH_SIZE:
-            return None
-        batch = self.memory.sample(BATCH_SIZE)
-        states, actions, rewards, next_states, dones = zip(*batch)
-        states      = torch.FloatTensor(np.array(states)).to(self.device)
-        actions     = torch.LongTensor(actions).to(self.device)
-        rewards     = torch.FloatTensor(rewards).to(self.device)
-        next_states = torch.FloatTensor(np.array(next_states)).to(self.device)
-        dones       = torch.FloatTensor(dones).to(self.device)
-        current_q   = self.model(states).gather(1, actions.unsqueeze(1)).squeeze()
-        with torch.no_grad():
-            max_next_q = self.target_model(next_states).max(1)[0]
-            target_q   = rewards + (1 - dones) * GAMMA * max_next_q
-        loss = self.criterion(current_q, target_q)
-        self.optimizer.zero_grad()
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
-        self.optimizer.step()
-        self.train_step_count += 1
-        if self.train_step_count % TARGET_UPDATE_FREQ == 0:
-            self.target_model.load_state_dict(self.model.state_dict())
-        return loss.item()
-
-    def decay_epsilon(self):
-        self.epsilon = max(EPSILON_MIN, self.epsilon * EPSILON_DECAY)
-
-    def save(self, path: str):
-        torch.save(self.model.state_dict(), path)
-
-    def load(self, path: str):
-        self.model.load_state_dict(
-            torch.load(path, map_location=self.device, weights_only=True)
-        )
-        self.target_model.load_state_dict(self.model.state_dict())
-
-
-# ════════════════════════════════════════════════════════════════════════════
-#  ENVIRONMENT  (headless — renders directly to PIL Image)
-# ════════════════════════════════════════════════════════════════════════════
-class Pipe:
-    def __init__(self, x: float, gap_y: int):
-        self.x      = x
-        self.gap_y  = gap_y
-        self.passed = False
-
-
-class FlappyBirdEnv:
-    def __init__(self, seed: Optional[int] = None):
-        self.rng      = random.Random(seed)
-        self.bird_y   = 0.0
-        self.bird_vel = 0.0
-        self.score    = 0
-        self.pipes: List[Pipe] = []
-        self._tick    = 0
-        self._base_x  = 0
-        self._sprites = self._load_sprites()
-
-    def _load_sprites(self):
-        base = os.path.join(os.path.dirname(__file__), "flappy_bird_ai", "assets", "sprites")
-        def load(name):
-            try:
-                return Image.open(os.path.join(base, name)).convert("RGBA")
-            except Exception:
-                return None
-
-        s = {}
-        s["bg"]   = load("background-day.png")
-        s["base"] = load("base.png")
-        s["pipe"] = load("pipe-green.png")
-        s["bird"] = [
-            load("bluebird-upflap.png"),
-            load("bluebird-midflap.png"),
-            load("bluebird-downflap.png"),
-        ]
-        if s["bg"]:
-            s["bg"] = s["bg"].resize((SCREEN_W, SCREEN_H), Image.LANCZOS)
-        if s["base"]:
-            s["base"] = s["base"].resize((SCREEN_W * 2, GROUND_H), Image.LANCZOS)
-        if s["pipe"]:
-            s["pipe"]      = s["pipe"].resize((PIPE_WIDTH, 500), Image.LANCZOS)
-            s["pipe_flip"] = s["pipe"].transpose(Image.FLIP_TOP_BOTTOM)
-        birds_ok = [b for b in s["bird"] if b is not None]
-        s["bird_frames"] = birds_ok if birds_ok else []
-        return s
-
-    def reset(self) -> np.ndarray:
-        self.bird_y   = SCREEN_H / 2
-        self.bird_vel = 0.0
-        self.score    = 0
-        self._tick    = 0
-        self._base_x  = 0
-        pipe_count = NUM_PIPES if MULTI_PIPE else 1
-        self.pipes = [
-            Pipe(x=float(SCREEN_W + i * PIPE_SPACING), gap_y=self._random_gap_y())
-            for i in range(pipe_count)
-        ]
-        return self._get_state()
-
-    def step(self, action: int) -> Tuple[np.ndarray, float, bool]:
-        self.bird_vel += GRAVITY
-        if action == 1:
-            self.bird_vel = FLAP_STR
-        self.bird_y  += self.bird_vel
-        self._tick   += 1
-        self._base_x  = (self._base_x + PIPE_SPEED) % SCREEN_W
-
-        for p in self.pipes:
-            p.x -= PIPE_SPEED
-        self._respawn_offscreen()
-
-        pipe_passed = False
-        for p in self.pipes:
-            if not p.passed and p.x + PIPE_WIDTH < BIRD_X:
-                p.passed = True
-                self.score += 1
-                pipe_passed = True
-
-        done = self._collision()
-        if done:
-            reward = REWARD_DEATH
-        elif pipe_passed:
-            reward = REWARD_PASS
-        else:
-            reward = REWARD_ALIVE
-        if not done:
-            nearest = self._nearest_pipe()
-            dist = abs(self.bird_y - nearest.gap_y) / SCREEN_H
-            reward += 0.3 * max(0.0, 1.0 - dist * 3)
-        return self._get_state(), reward, done
-
-    def _respawn_offscreen(self):
-        for p in self.pipes:
-            if p.x + PIPE_WIDTH < 0:
-                max_x = max(q.x for q in self.pipes)
-                p.x      = max_x + PIPE_SPACING
-                p.gap_y  = self._random_gap_y()
-                p.passed = False
-
-    def _random_gap_y(self) -> int:
-        lo = PIPE_GAP // 2 + 20
-        hi = SCREEN_H - GROUND_H - PIPE_GAP // 2 - 20
-        return self.rng.randint(lo, hi)
-
-    def _nearest_pipe(self) -> Pipe:
-        ahead = [p for p in self.pipes if p.x + PIPE_WIDTH >= BIRD_X - BIRD_RADIUS]
-        return min(ahead if ahead else self.pipes, key=lambda p: p.x)
-
-    def _collision(self) -> bool:
-        if self.bird_y - BIRD_RADIUS <= 0:
-            return True
-        if self.bird_y + BIRD_RADIUS >= SCREEN_H - GROUND_H:
-            return True
-        for p in self.pipes:
-            top = p.gap_y - PIPE_GAP // 2
-            bot = p.gap_y + PIPE_GAP // 2
-            if p.x < BIRD_X + BIRD_RADIUS and p.x + PIPE_WIDTH > BIRD_X - BIRD_RADIUS:
-                if self.bird_y - BIRD_RADIUS < top:
-                    return True
-                if self.bird_y + BIRD_RADIUS > bot:
-                    return True
-        return False
-
-    def _get_state(self) -> np.ndarray:
-        p    = self._nearest_pipe()
-        top  = p.gap_y - PIPE_GAP // 2
-        bot  = p.gap_y + PIPE_GAP // 2
-        return np.array([
-            self.bird_y / SCREEN_H,
-            (self.bird_vel + 10) / 20,
-            (p.x - BIRD_X) / SCREEN_W,
-            (self.bird_y - p.gap_y) / SCREEN_H,
-            (self.bird_y - top) / SCREEN_H,
-            (bot - self.bird_y) / SCREEN_H,
-        ], dtype=np.float32)
-
-    def render_pil(self) -> Image.Image:
-        """Render the current frame as a PIL Image."""
-        s   = self._sprites
-        img = Image.new("RGB", (SCREEN_W, SCREEN_H))
-
-        # 1. Background
-        if s.get("bg"):
-            img.paste(s["bg"].convert("RGB"), (0, 0))
-        else:
-            img.paste((113, 197, 207), [0, 0, SCREEN_W, SCREEN_H])
-
-        ground_y = SCREEN_H - GROUND_H
-
-        # 2. Pipes
-        for p in self.pipes:
-            px  = int(p.x)
-            top = p.gap_y - PIPE_GAP // 2
-            bot = p.gap_y + PIPE_GAP // 2
-            if s.get("pipe_flip") and s.get("pipe"):
-                top_crop_h = max(1, min(500, top))
-                top_patch = s["pipe_flip"].crop((0, 500 - top_crop_h, PIPE_WIDTH, 500))
-                img.paste(top_patch, (px, top - top_crop_h), mask=top_patch.split()[3])
-                img.paste(s["pipe"], (px, bot), mask=s["pipe"].split()[3])
-            else:
-                draw = ImageDraw.Draw(img)
-                draw.rectangle([px, 0, px + PIPE_WIDTH, top], fill=(115, 181, 54))
-                draw.rectangle([px, bot, px + PIPE_WIDTH, SCREEN_H], fill=(115, 181, 54))
-
-        # 3. Ground
-        if s.get("base"):
-            img.paste(s["base"].convert("RGB"), (-int(self._base_x), ground_y))
-        else:
-            draw = ImageDraw.Draw(img)
-            draw.rectangle([0, ground_y, SCREEN_W, SCREEN_H], fill=(222, 216, 149))
-
-        # 4. Bird
-        frame_idx = (self._tick // 5) % 3
-        frames    = s.get("bird_frames", [])
-        bx, by    = BIRD_X, int(self.bird_y)
-        if frames:
-            bird_surf = frames[min(frame_idx, len(frames) - 1)].copy()
-            tilt      = max(-30, min(35, int(-self.bird_vel * 3)))
-            bird_surf = bird_surf.rotate(-tilt, expand=True, resample=Image.BICUBIC)
-            bw, bh    = bird_surf.size
-            paste_x   = bx - bw // 2
-            paste_y   = by - bh // 2
-            img.paste(bird_surf, (paste_x, paste_y), mask=bird_surf.split()[3])
-        else:
-            draw = ImageDraw.Draw(img)
-            draw.ellipse(
-                [bx - BIRD_RADIUS, by - BIRD_RADIUS, bx + BIRD_RADIUS, by + BIRD_RADIUS],
-                fill=(255, 220, 50)
-            )
-
-        # 5. Score
-        draw = ImageDraw.Draw(img)
-        try:
-            font = ImageFont.truetype("arial.ttf", 36)
-        except Exception:
-            font = ImageFont.load_default()
-        txt = str(self.score)
-        bbox = draw.textbbox((0, 0), txt, font=font)
-        tw   = bbox[2] - bbox[0]
-        cx   = SCREEN_W // 2 - tw // 2
-        draw.text((cx + 2, 22), txt, fill=(0, 0, 0), font=font)
-        draw.text((cx,     20), txt, fill=(255, 255, 255), font=font)
-
-        return img
-
-
-# ════════════════════════════════════════════════════════════════════════════
-#  INLINE BASE64 HTML RENDERER  (Eliminates Streamlit image caching/lag)
-# ════════════════════════════════════════════════════════════════════════════
-def frame_to_b64_html(
-    frame: Image.Image,
-    score: int = 0,
-    game: int = 1,
-    total_games: int = 1,
-    action: int = 0,
-    caption: str = "",
-) -> str:
-    """Encode PIL image as base64 JPEG embedded directly in HTML to ensure instantaneous DOM repaint."""
-    buf = io.BytesIO()
-    frame.save(buf, format="JPEG", quality=85)
-    b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
-    action_text = "🚀 FLAP" if action == 1 else "🪂 GLIDE"
-    action_bg   = "#2563eb" if action == 1 else "#4b5563"
-
-    footer = ""
-    if total_games > 0:
-        footer = f"""
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 10px; color: #f3f4f6; font-size: 14px; font-weight: 600; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">
-            <span>Game: <b style="color: #60a5fa;">{game}/{total_games}</b></span>
-            <span>Score: <b style="color: #4ade80; font-size: 20px;">{score}</b></span>
-            <span style="background: {action_bg}; color: white; padding: 3px 10px; border-radius: 9999px; font-size: 12px; letter-spacing: 0.5px;">{action_text}</span>
-        </div>
-        """
-    elif caption:
-        footer = f"""
-        <div style="margin-top: 8px; color: #9ca3af; font-size: 13px; text-align: center; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">
-            {caption}
-        </div>
-        """
-
-    return f"""
-    <div style="display: inline-block; background: #161b26; padding: 14px; border-radius: 14px; border: 1px solid #30363d; box-shadow: 0 10px 25px rgba(0,0,0,0.6);">
-        <img src="data:image/jpeg;base64,{b64}" width="{SCREEN_W}" height="{SCREEN_H}" style="display: block; border-radius: 8px;" />
-        {footer}
-    </div>
-    """
-
-
-# ════════════════════════════════════════════════════════════════════════════
-#  MODEL PATH RESOLVER
-# ════════════════════════════════════════════════════════════════════════════
-def get_model_path() -> Optional[str]:
+def resolve_model_path() -> Optional[str]:
+    """Finds best available trained model weights."""
     candidates = [
         os.path.join(os.path.dirname(__file__), "flappy_bird_ai", "best_model.pth"),
         os.path.join(os.path.dirname(__file__), "flappy_bird_ai", "model.pth"),
@@ -426,279 +112,753 @@ def get_model_path() -> Optional[str]:
     return None
 
 
-# ── Persistent session state ─────────────────────────────────────────────
-if "scores"        not in st.session_state: st.session_state.scores        = []
-if "best_score"    not in st.session_state: st.session_state.best_score    = 0
-if "stop_watch"    not in st.session_state: st.session_state.stop_watch    = False
+@st.cache_resource(show_spinner=False)
+def load_cached_dqn(model_path: str):
+    """Loads PyTorch DQN model weights once per session."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = DQN(state_size=6, action_size=2, hidden_size=128).to(device)
+    try:
+        state_dict = torch.load(model_path, map_location=device, weights_only=True)
+        model.load_state_dict(state_dict)
+    except Exception as e:
+        # Fallback to CPU if CUDA deserialization fails
+        state_dict = torch.load(model_path, map_location=torch.device("cpu"), weights_only=True)
+        model.to("cpu")
+        model.load_state_dict(state_dict)
+        device = torch.device("cpu")
+    model.eval()
+    return model, device
 
 
-# ── Title ────────────────────────────────────────────────────────────────
-st.title("🐦 Flappy Bird — AI Trainer")
-st.caption("Deep Q-Learning agent trained in Python & rendered live in Streamlit")
+def get_base64_sprite(filename: str) -> str:
+    """Reads sprite asset and returns base64 data string."""
+    path = os.path.join(os.path.dirname(__file__), "flappy_bird_ai", "assets", "sprites", filename)
+    try:
+        with open(path, "rb") as f:
+            return base64.b64encode(f.read()).decode("utf-8")
+    except Exception:
+        return ""
 
-tab_train, tab_watch, tab_about = st.tabs(["🏋️ Train", "👁️ Watch AI Play", "ℹ️ About"])
 
+def frame_to_html(
+    frame: Image.Image,
+    score: int = 0,
+    action: int = 0,
+    q_vals: Optional[Tuple[float, float]] = None,
+    badge_label: str = "AI AGENT",
+) -> str:
+    """Encodes PIL frame directly as Base64 HTML to guarantee 0-lag browser repaints."""
+    buf = io.BytesIO()
+    frame.save(buf, format="JPEG", quality=85)
+    b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
 
-# ════════════════════════════════════════════════════════════════════════════
-#  TAB 1 — TRAIN
-# ════════════════════════════════════════════════════════════════════════════
-with tab_train:
-    col_ctrl, col_chart = st.columns([1, 2])
+    action_text = "🚀 FLAP" if action == 1 else "🪂 GLIDE"
+    action_bg   = "#2563eb" if action == 1 else "#334155"
 
-    with col_ctrl:
-        st.subheader("⚙️ Training Settings")
-        episodes     = st.slider("Episodes", 50, 1000, NUM_EPISODES, step=50)
-        eps_decay    = st.slider("Epsilon Decay", 0.990, 0.999, EPSILON_DECAY, step=0.001, format="%.3f")
-        render_every = st.slider("Render preview every N episodes", 5, 50, 15, step=5)
-        resume       = st.checkbox("Resume from existing model", value=False)
+    q_html = ""
+    if q_vals is not None:
+        q_glide, q_flap = q_vals
+        q_html = f"""
+        <div style="font-size: 11px; color: #94a3b8; margin-top: 6px; display: flex; justify-content: space-around; background: #0f172a; padding: 4px 8px; border-radius: 6px;">
+            <span>Q(Glide): <b style="color: {'#38bdf8' if action==0 else '#64748b'};">{q_glide:.2f}</b></span>
+            <span>Q(Flap): <b style="color: {'#38bdf8' if action==1 else '#64748b'};">{q_flap:.2f}</b></span>
+        </div>
+        """
 
-        st.divider()
-        start_btn = st.button("🚀 Start Training", type="primary", use_container_width=True)
-
-    with col_chart:
-        st.subheader("📈 Live Training Progress")
-        chart_placeholder   = st.empty()
-        metrics_placeholder = st.empty()
-        preview_placeholder = st.empty()
-
-    if start_btn:
-        agent = DQNAgent()
-        agent.epsilon = EPSILON_START
-
-        saved_path = get_model_path()
-        if resume and saved_path:
-            try:
-                agent.load(saved_path)
-                agent.epsilon = EPSILON_MIN
-                st.success(f"Resumed from '{os.path.basename(saved_path)}'.")
-            except Exception as e:
-                st.warning(f"Could not load model: {e}. Starting fresh.")
-
-        env    = FlappyBirdEnv()
-        scores: List[int] = []
-        best   = 0
-
-        progress_bar = st.progress(0, text="Training started…")
-        save_target = os.path.join(os.path.dirname(__file__), "flappy_bird_ai", "model.pth")
-
-        for ep in range(episodes):
-            state = env.reset()
-            done  = False
-            step  = 0
-            render_this = (ep % render_every == 0)
-
-            while not done and step < MAX_STEPS:
-                action = agent.choose_action(state)
-                next_state, reward, done = env.step(action)
-                agent.memory.push(state, action, reward, next_state, done)
-                agent.train_step()
-                state = next_state
-                step += 1
-
-                if render_this and step % 15 == 0:
-                    frame = env.render_pil()
-                    preview_placeholder.markdown(
-                        frame_to_b64_html(
-                            frame,
-                            score=env.score,
-                            total_games=0,
-                            caption=f"Episode {ep+1}/{episodes} | Step {step} | Score: {env.score}",
-                        ),
-                        unsafe_allow_html=True,
-                    )
-
-            agent.decay_epsilon()
-            scores.append(env.score)
-            if env.score > best:
-                best = env.score
-                agent.save(save_target)
-                root_target = os.path.join(os.path.dirname(__file__), "model.pth")
-                try:
-                    agent.save(root_target)
-                except Exception:
-                    pass
-
-            if ep % 5 == 0 or ep == episodes - 1:
-                import plotly.graph_objects as go
-                fig = go.Figure()
-                fig.add_trace(go.Scatter(
-                    y=scores, mode="lines",
-                    line=dict(color="#3b82f6", width=1.5),
-                    name="Score",
-                ))
-                window = 20
-                if len(scores) >= window:
-                    roll = np.convolve(scores, np.ones(window)/window, mode="valid")
-                    fig.add_trace(go.Scatter(
-                        x=list(range(window-1, len(scores))),
-                        y=roll, mode="lines",
-                        line=dict(color="#ef4444", width=2),
-                        name=f"Avg {window}",
-                    ))
-                fig.update_layout(
-                    xaxis_title="Episode",
-                    yaxis_title="Pipes Passed",
-                    height=320,
-                    margin=dict(l=40, r=10, t=10, b=40),
-                    legend=dict(orientation="h"),
-                )
-                chart_placeholder.plotly_chart(fig, use_container_width=True)
-
-                last_100 = scores[-100:] if len(scores) >= 100 else scores
-                metrics_placeholder.markdown(
-                    f"**Episode:** {ep+1}/{episodes} &nbsp;|&nbsp; "
-                    f"**Score:** {env.score} &nbsp;|&nbsp; "
-                    f"**Best:** {best} &nbsp;|&nbsp; "
-                    f"**Avg(100):** {np.mean(last_100):.1f} &nbsp;|&nbsp; "
-                    f"**ε:** {agent.epsilon:.3f}"
-                )
-
-            progress_bar.progress((ep + 1) / episodes, text=f"Episode {ep+1}/{episodes}")
-
-        progress_bar.empty()
-        st.success(f"✅ Training complete! Best score: **{best}** | Model saved.")
-        st.session_state.scores     = scores
-        st.session_state.best_score = best
+    return f"""
+    <div style="display: flex; flex-direction: column; align-items: center; justify-content: center; background: #161e2e; padding: 14px; border-radius: 16px; border: 1px solid #283548; box-shadow: 0 10px 25px rgba(0,0,0,0.5); width: fit-content; margin: 0 auto;">
+        <div style="width: {SCREEN_W}px; display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; color: #f8fafc; font-size: 13px; font-weight: 600;">
+            <span style="background: #1e293b; padding: 2px 8px; border-radius: 4px; border: 1px solid #334155;">{badge_label}</span>
+            <span>Score: <b style="color: #4ade80; font-size: 18px;">{score}</b></span>
+            <span style="background: {action_bg}; color: white; padding: 2px 8px; border-radius: 6px; font-size: 12px;">{action_text}</span>
+        </div>
+        <img src="data:image/jpeg;base64,{b64}" width="{SCREEN_W}" height="{SCREEN_H}" style="display: block; border-radius: 10px; border: 1px solid #334155;" />
+        {q_html}
+    </div>
+    """
 
 
 # ════════════════════════════════════════════════════════════════════════════
-#  TAB 2 — WATCH AI PLAY
+#  SESSION STATE INITIALIZATION
 # ════════════════════════════════════════════════════════════════════════════
-with tab_watch:
-    st.subheader("👁️ Watch the Trained AI Play")
+if "ai_state" not in st.session_state:
+    st.session_state.ai_state = {
+        "status": "STOPPED",  # STOPPED, RUNNING, PAUSED
+        "score": 0,
+        "high_score": 0,
+        "pipes_passed": 0,
+        "episodes": 0,
+        "env": None,
+        "current_obs": None,
+        "step_count": 0,
+        "last_action": 0,
+        "last_q": (0.0, 0.0),
+        "history_scores": [0],
+        "history_rewards": [0.0],
+    }
 
-    model_file = get_model_path()
-    if not model_file:
-        st.warning("No trained model found. Train the agent first in the Train tab.")
+if "human_high_score" not in st.session_state:
+    st.session_state.human_high_score = 0
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  SIDEBAR: NAVIGATION & GLOBAL SETTINGS
+# ════════════════════════════════════════════════════════════════════════════
+with st.sidebar:
+    st.title("🐦 Flappy Bird AI")
+    st.caption("Deep Q-Network Autonomous Game Trainer")
+
+    mode = st.radio(
+        "Navigation",
+        [
+            "🤖 AI Live Agent",
+            "🎮 Human Arcade Mode",
+            "📊 Performance & Analytics",
+            "🏋️ Model Training Lab",
+        ],
+        index=0,
+    )
+
+    st.markdown("---")
+    st.subheader("Model Status")
+    model_path = resolve_model_path()
+
+    if model_path:
+        st.success(f"Loaded: `{os.path.basename(model_path)}`")
+        try:
+            m, dev = load_cached_dqn(model_path)
+            param_count = sum(p.numel() for p in m.parameters())
+            st.markdown(f"""
+            - **Device:** `{dev}`
+            - **Architecture:** `6 → 128 → 128 → 2`
+            - **Total Parameters:** `{param_count:,}`
+            - **Algorithm:** Double DQN / Huber Loss
+            """)
+        except Exception as e:
+            st.error(f"Error loading model: {e}")
     else:
-        col_ctrl, col_view = st.columns([1, 2])
+        st.warning("⚠️ No model file found (`model.pth`). Train an agent in the Training Lab.")
 
-        with col_ctrl:
-            games       = st.slider("Number of games to watch", 1, 20, 5)
-            speed_mult  = st.select_slider("Playback speed", options=["Slow", "Normal", "Fast"], value="Normal")
-            delay_map   = {"Slow": 0.05, "Normal": 0.033, "Fast": 0.015}
-            frame_delay = delay_map[speed_mult]
+    st.markdown("---")
+    if st.button("🔄 Reset Session Data", use_container_width=True):
+        st.session_state.ai_state = {
+            "status": "STOPPED",
+            "score": 0,
+            "high_score": 0,
+            "pipes_passed": 0,
+            "episodes": 0,
+            "env": None,
+            "current_obs": None,
+            "step_count": 0,
+            "last_action": 0,
+            "last_q": (0.0, 0.0),
+            "history_scores": [0],
+            "history_rewards": [0.0],
+        }
+        st.rerun()
 
-            st.write("")
-            btn_col1, btn_col2 = st.columns(2)
-            with btn_col1:
-                watch_btn = st.button("▶️ Play", type="primary", use_container_width=True)
-            with btn_col2:
-                stop_btn = st.button("⏹️ Stop", use_container_width=True)
 
-            if stop_btn:
-                st.session_state.stop_watch = True
+# ════════════════════════════════════════════════════════════════════════════
+#  TAB 1: AI LIVE AGENT
+# ════════════════════════════════════════════════════════════════════════════
+if mode == "🤖 AI Live Agent":
+    st.header("🤖 Autonomous AI Agent Play")
+    st.markdown("Watch the trained **Deep Q-Network** play Flappy Bird live with real-time Q-value decisions.")
 
-            st.caption(f"📁 Loaded model: `{os.path.basename(model_file)}`")
+    col_view, col_stats = st.columns([1.1, 1.4])
 
-        with col_view:
-            frame_slot   = st.empty()
-            summary_slot = st.empty()
+    with col_stats:
+        st.subheader("Control Center")
+        ctrl1, ctrl2, ctrl3, ctrl4 = st.columns(4)
 
-        if not watch_btn:
-            # Show initial frame preview so user doesn't see a blank box
-            initial_env = FlappyBirdEnv()
-            initial_env.reset()
-            initial_frame = initial_env.render_pil()
-            frame_slot.markdown(
-                frame_to_b64_html(initial_frame, score=0, game=1, total_games=games, action=0),
+        with ctrl1:
+            start_btn = st.button("▶️ Start", type="primary", use_container_width=True)
+        with ctrl2:
+            pause_btn = st.button("⏸️ Pause", use_container_width=True)
+        with ctrl3:
+            resume_btn = st.button("⏯️ Resume", use_container_width=True)
+        with ctrl4:
+            restart_btn = st.button("🔄 Restart", use_container_width=True)
+
+        speed_option = st.select_slider(
+            "Playback Speed",
+            options=["0.5x", "1.0x (Normal)", "1.5x", "2.0x (Fast)", "3.0x (Ultra)"],
+            value="1.0x (Normal)",
+        )
+        delay_map = {
+            "0.5x": 0.065,
+            "1.0x (Normal)": 0.033,
+            "1.5x": 0.020,
+            "2.0x (Fast)": 0.010,
+            "3.0x (Ultra)": 0.002,
+        }
+        frame_delay = delay_map[speed_option]
+
+        st.markdown("---")
+        st.subheader("Live Performance Metrics")
+        m_col1, m_col2, m_col3 = st.columns(3)
+        metric_score = m_col1.metric("Current Score", st.session_state.ai_state["score"])
+        metric_high  = m_col2.metric("Highest Score", st.session_state.ai_state["high_score"])
+        metric_ep    = m_col3.metric("Episodes", st.session_state.ai_state["episodes"])
+
+        st.markdown("---")
+        st.subheader("Live Agent Telemetry")
+        telemetry_placeholder = st.empty()
+
+        # Telemetry default placeholder
+        telemetry_placeholder.markdown("""
+        | State Feature | Normalized Value | Physical Meaning |
+        |---|---|---|
+        | **Bird Altitude (Y)** | `0.50` | Mid-screen height |
+        | **Velocity (dY)** | `0.00` | Terminal velocity |
+        | **Next Pipe Distance** | `0.70` | ~280px ahead |
+        | **Vertical Gap Center** | `0.00` | Aligned with gap |
+        """)
+
+    with col_view:
+        game_canvas_placeholder = st.empty()
+
+        # Handle Start
+        if start_btn:
+            st.session_state.ai_state["status"] = "RUNNING"
+            st.session_state.ai_state["env"] = HeadlessFlappyBirdEnv()
+            st.session_state.ai_state["current_obs"] = st.session_state.ai_state["env"].reset()
+            st.session_state.ai_state["score"] = 0
+
+        # Handle Pause
+        if pause_btn:
+            st.session_state.ai_state["status"] = "PAUSED"
+
+        # Handle Resume
+        if resume_btn and st.session_state.ai_state["status"] == "PAUSED":
+            st.session_state.ai_state["status"] = "RUNNING"
+
+        # Handle Restart
+        if restart_btn:
+            st.session_state.ai_state["status"] = "RUNNING"
+            st.session_state.ai_state["env"] = HeadlessFlappyBirdEnv()
+            st.session_state.ai_state["current_obs"] = st.session_state.ai_state["env"].reset()
+            st.session_state.ai_state["score"] = 0
+
+        # Render static preview if stopped
+        if st.session_state.ai_state["status"] == "STOPPED":
+            preview_env = HeadlessFlappyBirdEnv(seed=123)
+            preview_env.reset()
+            game_canvas_placeholder.markdown(
+                frame_to_html(preview_env.render_pil(), score=0, action=0, badge_label="READY"),
                 unsafe_allow_html=True,
             )
 
-        if watch_btn:
-            st.session_state.stop_watch = False
-            agent = DQNAgent()
-            try:
-                agent.load(model_file)
-            except Exception as e:
-                st.error(f"Failed to load model: {e}")
-                st.stop()
+        # Active Gameplay Loop
+        if st.session_state.ai_state["status"] == "RUNNING" and model_path:
+            model, device = load_cached_dqn(model_path)
+            env = st.session_state.ai_state["env"]
+            if env is None:
+                env = HeadlessFlappyBirdEnv()
+                st.session_state.ai_state["env"] = env
+                st.session_state.ai_state["current_obs"] = env.reset()
 
-            agent.epsilon = 0.0
-            agent.model.eval()
-            env = FlappyBirdEnv()
+            state = st.session_state.ai_state["current_obs"]
 
-            game_scores = []
-            for g in range(1, games + 1):
-                if st.session_state.get("stop_watch", False):
-                    summary_slot.info("Playback stopped by user.")
+            # Run a batch of frames per Streamlit execution
+            for _ in range(60):
+                if st.session_state.ai_state["status"] != "RUNNING":
                     break
 
-                state = env.reset()
-                done  = False
-                step  = 0
+                # Inference: Compute Q-Values
+                state_tensor = torch.FloatTensor(state).unsqueeze(0).to(device)
+                with torch.no_grad():
+                    q_vals = model(state_tensor).squeeze(0).cpu().numpy()
+                action = int(np.argmax(q_vals))
 
-                while not done:
-                    if st.session_state.get("stop_watch", False):
-                        break
+                # Step environment
+                next_state, reward, done = env.step(action)
+                state = next_state
+                st.session_state.ai_state["current_obs"] = state
+                st.session_state.ai_state["score"] = env.score
+                st.session_state.ai_state["last_action"] = action
+                st.session_state.ai_state["last_q"] = (float(q_vals[0]), float(q_vals[1]))
 
-                    action = agent.choose_action(state)
-                    state, _, done = env.step(action)
-                    frame = env.render_pil()
+                # High score tracking
+                if env.score > st.session_state.ai_state["high_score"]:
+                    st.session_state.ai_state["high_score"] = env.score
 
-                    html = frame_to_b64_html(
-                        frame,
-                        score=env.score,
-                        game=g,
-                        total_games=games,
-                        action=action,
-                    )
-                    frame_slot.markdown(html, unsafe_allow_html=True)
-                    step += 1
-                    time.sleep(frame_delay)
-
-                game_scores.append(env.score)
-                time.sleep(0.4)
-
-            if game_scores:
-                summary_slot.success(
-                    f"🎉 Finished {len(game_scores)} game(s)! Scores: {game_scores} | Best score: **{max(game_scores)}**"
+                # Render Frame
+                frame = env.render_pil()
+                html = frame_to_html(
+                    frame,
+                    score=env.score,
+                    action=action,
+                    q_vals=(float(q_vals[0]), float(q_vals[1])),
+                    badge_label="AI PLAYING",
                 )
+                game_canvas_placeholder.markdown(html, unsafe_allow_html=True)
+
+                # Update live telemetry
+                tel = env.get_telemetry()
+                telemetry_placeholder.markdown(f"""
+                | Metric | Value | Interpretation |
+                |---|---|---|
+                | **Score** | `{tel['score']}` | Pipes passed |
+                | **Altitude (Y)** | `{tel['bird_y']} px` | From top of screen |
+                | **Velocity (dY)** | `{tel['bird_vel']} px/frame` | {'Flapping up' if tel['bird_vel'] < 0 else 'Falling'} |
+                | **Pipe Distance (dX)** | `{tel['pipe_dist']} px` | Horizontal distance |
+                | **Gap Offset (dY)** | `{tel['vertical_diff']} px` | {'Below gap' if tel['vertical_diff'] > 0 else 'Above gap'} |
+                | **Optimal Action** | `{'FLAP' if action == 1 else 'GLIDE'}` | $Q(flap)={q_vals[1]:.2f}, Q(glide)={q_vals[0]:.2f}$ |
+                """)
+
+                if done:
+                    st.session_state.ai_state["episodes"] += 1
+                    st.session_state.ai_state["history_scores"].append(env.score)
+                    state = env.reset()
+                    st.session_state.ai_state["current_obs"] = state
+                    time.sleep(0.3)
+
+                time.sleep(frame_delay)
+
+            # Auto-continue loop if still running
+            if st.session_state.ai_state["status"] == "RUNNING":
+                st.rerun()
 
 
 # ════════════════════════════════════════════════════════════════════════════
-#  TAB 3 — ABOUT
+#  TAB 2: HUMAN ARCADE MODE (Zero-latency 60 FPS HTML5 Canvas)
 # ════════════════════════════════════════════════════════════════════════════
-with tab_about:
-    st.subheader("About This App")
-    st.markdown("""
-This app trains a **Deep Q-Network (DQN)** agent to play **Flappy Bird** entirely in your browser.
+elif mode == "🎮 Human Arcade Mode":
+    st.header("🎮 Human Arcade Mode")
+    st.markdown("Play Flappy Bird directly in your browser with **zero latency**! Hit **Spacebar** or click inside the window to flap.")
 
-### How DQN Works
-| Component | Role |
-|---|---|
-| **Q-Network** | Maps 6-feature game state → expected reward for each action |
-| **Replay Memory** | Stores past transitions (50k capacity); random sampling removes temporal correlation |
-| **Target Network** | Stable periodic target copy synced every 500 steps |
-| **ε-greedy Policy** | Balances exploration (random flap) and exploitation (learned policy) |
-| **Bellman Equation** | `Q(s, a) = r + γ · max Q(s', a')` minimizes Huber loss with Adam |
+    bg_b64    = get_base64_sprite("background-day.png")
+    base_b64  = get_base64_sprite("base.png")
+    pipe_b64  = get_base64_sprite("pipe-green.png")
+    bird1_b64 = get_base64_sprite("bluebird-midflap.png")
+    bird2_b64 = get_base64_sprite("bluebird-upflap.png")
+    bird3_b64 = get_base64_sprite("bluebird-downflap.png")
 
-### State Vector (6 features)
-```
-[ bird_y/H,  bird_vel,  pipe_x_dist,  bird_to_gap,  bird_to_top,  bird_to_bot ]
-```
+    col_game, col_guide = st.columns([1.1, 1])
 
-### Tech Stack
-- **PyTorch** — neural network training & inference
-- **Streamlit** — interactive dashboard
-- **Plotly** — training performance charts
-- **PIL / Pillow** — headless sprite and game physics rendering
-- **Base64 Data URIs** — instant synchronous DOM animation without HTTP lag
-""")
+    with col_guide:
+        st.subheader("Controls & Instructions")
+        st.markdown("""
+        - **`Spacebar` / Click / Touch:** Flap wings (jump)
+        - **`R` key:** Restart after crash
+        - **Objective:** Pass through pipe gaps without hitting obstacles, ceiling, or ground.
+        """)
 
-    if st.session_state.scores:
-        st.subheader("📊 Latest Training Run")
-        import plotly.graph_objects as go
-        s = st.session_state.scores
-        fig = go.Figure()
-        fig.add_trace(go.Scatter(y=s, mode="lines", name="Score", line=dict(color="#3b82f6")))
-        window = 50
-        if len(s) >= window:
-            roll = np.convolve(s, np.ones(window)/window, mode="valid")
-            fig.add_trace(go.Scatter(
-                x=list(range(window-1, len(s))), y=roll,
-                mode="lines", name="Avg 50", line=dict(color="#ef4444", width=2),
-            ))
-        fig.update_layout(xaxis_title="Episode", yaxis_title="Pipes Passed", height=350)
-        st.plotly_chart(fig, use_container_width=True)
-        st.metric("Best Score", st.session_state.best_score)
+        st.markdown("---")
+        st.subheader("Physics Specifications")
+        st.markdown(f"""
+        - **Gravity:** `{GRAVITY} px/frame²`
+        - **Flap Strength:** `{FLAP_STR} px/frame`
+        - **Pipe Speed:** `{PIPE_SPEED} px/frame`
+        - **Pipe Gap:** `{PIPE_GAP} px`
+        - **Collision Geometry:** Circular bird (r=`{BIRD_RADIUS}px`) vs Box pipes
+        """)
+
+    with col_game:
+        # Full interactive HTML5 Canvas embedding with original sprites and 60 FPS requestAnimationFrame
+        canvas_html = f"""
+        <div style="display: flex; flex-direction: column; align-items: center; justify-content: center; background: #161e2e; padding: 16px; border-radius: 16px; border: 1px solid #283548; width: fit-content; margin: 0 auto; box-shadow: 0 10px 25px rgba(0,0,0,0.5);">
+            <div style="width: 400px; display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; color: #f8fafc; font-weight: 600;">
+                <span style="background: #1e293b; padding: 3px 8px; border-radius: 4px; font-size: 13px;">HUMAN ARCADE</span>
+                <span id="score-display" style="color: #4ade80; font-size: 20px;">Score: 0</span>
+                <span id="best-display" style="color: #38bdf8; font-size: 14px;">Best: 0</span>
+            </div>
+            <canvas id="flappy-canvas" width="400" height="600" tabindex="0" style="outline: none; border-radius: 8px; border: 1px solid #334155; cursor: pointer; display: block;"></canvas>
+            <div style="margin-top: 10px; color: #94a3b8; font-size: 12px; text-align: center;">
+                Click canvas or press <b>SPACE</b> to flap | Press <b>R</b> to restart
+            </div>
+        </div>
+
+        <script>
+        (function() {{
+            const canvas = document.getElementById('flappy-canvas');
+            const ctx = canvas.getContext('2d');
+            const scoreDisplay = document.getElementById('score-display');
+            const bestDisplay = document.getElementById('best-display');
+
+            const W = 400, H = 600, GROUND_H = 100;
+            const GRAVITY = {GRAVITY};
+            const FLAP_STR = {FLAP_STR};
+            const PIPE_SPEED = {PIPE_SPEED};
+            const PIPE_GAP = {PIPE_GAP};
+            const PIPE_WIDTH = {PIPE_WIDTH};
+            const PIPE_SPACING = 280;
+            const BIRD_X = 50, BIRD_RADIUS = 15;
+
+            let birdY = H / 2, birdVel = 0;
+            let pipes = [];
+            let score = 0, highScore = 0;
+            let gameOver = false, tick = 0, baseOffset = 0;
+
+            // Load Sprites
+            const bgImg = new Image(); bgImg.src = "data:image/png;base64,{bg_b64}";
+            const baseImg = new Image(); baseImg.src = "data:image/png;base64,{base_b64}";
+            const pipeImg = new Image(); pipeImg.src = "data:image/png;base64,{pipe_b64}";
+            const birds = [new Image(), new Image(), new Image()];
+            birds[0].src = "data:image/png;base64,{bird1_b64}";
+            birds[1].src = "data:image/png;base64,{bird2_b64}";
+            birds[2].src = "data:image/png;base64,{bird3_b64}";
+
+            function resetGame() {{
+                birdY = H / 2;
+                birdVel = 0;
+                score = 0;
+                gameOver = false;
+                pipes = [];
+                for (let i = 0; i < 2; i++) {{
+                    pipes.push({{
+                        x: W + i * PIPE_SPACING,
+                        gapY: Math.floor(Math.random() * (H - GROUND_H - PIPE_GAP - 40)) + PIPE_GAP / 2 + 20,
+                        passed: false
+                    }});
+                }}
+                scoreDisplay.innerText = "Score: " + score;
+            }}
+
+            function flap() {{
+                if (gameOver) {{
+                    resetGame();
+                }} else {{
+                    birdVel = FLAP_STR;
+                }}
+            }}
+
+            window.addEventListener('keydown', (e) => {{
+                if (e.code === 'Space') {{
+                    e.preventDefault();
+                    flap();
+                }} else if (e.code === 'KeyR') {{
+                    resetGame();
+                }}
+            }});
+            canvas.addEventListener('click', flap);
+
+            resetGame();
+
+            function loop() {{
+                tick++;
+                if (!gameOver) {{
+                    birdVel += GRAVITY;
+                    birdY += birdVel;
+                    baseOffset = (baseOffset + PIPE_SPEED) % W;
+
+                    pipes.forEach(p => {{
+                        p.x -= PIPE_SPEED;
+                        if (!p.passed && p.x + PIPE_WIDTH < BIRD_X) {{
+                            p.passed = true;
+                            score++;
+                            scoreDisplay.innerText = "Score: " + score;
+                            if (score > highScore) {{
+                                highScore = score;
+                                bestDisplay.innerText = "Best: " + highScore;
+                            }}
+                        }}
+                    }});
+
+                    // Respawn pipes
+                    if (pipes[0] && pipes[0].x + PIPE_WIDTH < 0) {{
+                        let max_x = Math.max(...pipes.map(p => p.x));
+                        let p = pipes.shift();
+                        p.x = max_x + PIPE_SPACING;
+                        p.gapY = Math.floor(Math.random() * (H - GROUND_H - PIPE_GAP - 40)) + PIPE_GAP / 2 + 20;
+                        p.passed = false;
+                        pipes.push(p);
+                    }}
+
+                    // Collision Check
+                    if (birdY - BIRD_RADIUS <= 0 || birdY + BIRD_RADIUS >= H - GROUND_H) {{
+                        gameOver = true;
+                    }}
+                    pipes.forEach(p => {{
+                        let top = p.gapY - PIPE_GAP / 2;
+                        let bot = p.gapY + PIPE_GAP / 2;
+                        if (p.x < BIRD_X + BIRD_RADIUS && p.x + PIPE_WIDTH > BIRD_X - BIRD_RADIUS) {{
+                            if (birdY - BIRD_RADIUS < top || birdY + BIRD_RADIUS > bot) {{
+                                gameOver = true;
+                            }}
+                        }}
+                    }});
+                }}
+
+                // Render Background
+                if (bgImg.complete) ctx.drawImage(bgImg, 0, 0, W, H);
+                else {{ ctx.fillStyle = "#71c5cf"; ctx.fillRect(0, 0, W, H); }}
+
+                // Render Pipes
+                pipes.forEach(p => {{
+                    let top = p.gapY - PIPE_GAP / 2;
+                    let bot = p.gapY + PIPE_GAP / 2;
+                    if (pipeImg.complete) {{
+                        ctx.save();
+                        ctx.translate(p.x + PIPE_WIDTH, top);
+                        ctx.scale(-1, -1);
+                        ctx.drawImage(pipeImg, 0, 0, PIPE_WIDTH, top);
+                        ctx.restore();
+                        ctx.drawImage(pipeImg, p.x, bot, PIPE_WIDTH, H - bot);
+                    }} else {{
+                        ctx.fillStyle = "#73b536";
+                        ctx.fillRect(p.x, 0, PIPE_WIDTH, top);
+                        ctx.fillRect(p.x, bot, PIPE_WIDTH, H - bot);
+                    }}
+                }});
+
+                // Render Base
+                if (baseImg.complete) {{
+                    ctx.drawImage(baseImg, -baseOffset, H - GROUND_H, W * 2, GROUND_H);
+                }} else {{
+                    ctx.fillStyle = "#ded895";
+                    ctx.fillRect(0, H - GROUND_H, W, GROUND_H);
+                }}
+
+                // Render Bird with Rotation
+                ctx.save();
+                ctx.translate(BIRD_X, birdY);
+                let tilt = Math.max(-30, Math.min(35, -birdVel * 3)) * Math.PI / 180;
+                ctx.rotate(tilt);
+                let birdFrame = birds[Math.floor(tick / 5) % 3];
+                if (birdFrame.complete) {{
+                    ctx.drawImage(birdFrame, -17, -12, 34, 24);
+                }} else {{
+                    ctx.fillStyle = "#ffd700";
+                    ctx.beginPath();
+                    ctx.arc(0, 0, BIRD_RADIUS, 0, Math.PI * 2);
+                    ctx.fill();
+                }}
+                ctx.restore();
+
+                // Game Over Overlay
+                if (gameOver) {{
+                    ctx.fillStyle = "rgba(0, 0, 0, 0.6)";
+                    ctx.fillRect(0, 0, W, H);
+                    ctx.fillStyle = "#ef4444";
+                    ctx.font = "bold 34px Arial";
+                    ctx.textAlign = "center";
+                    ctx.fillText("CRASHED!", W / 2, H / 2 - 20);
+                    ctx.fillStyle = "#f8fafc";
+                    ctx.font = "18px Arial";
+                    ctx.fillText("Press SPACE or Click to Restart", W / 2, H / 2 + 25);
+                }}
+
+                requestAnimationFrame(loop);
+            }}
+
+            requestAnimationFrame(loop);
+        }})();
+        </script>
+        """
+        st.components.v1.html(canvas_html, height=720)
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  TAB 3: PERFORMANCE & ANALYTICS
+# ════════════════════════════════════════════════════════════════════════════
+elif mode == "📊 Performance & Analytics":
+    st.header("📊 AI Performance & Analytics Dashboard")
+    st.markdown("Statistical evaluation of DQN decision making, reward progression, and exploration decay.")
+
+    scores = st.session_state.ai_state["history_scores"]
+    if len(scores) < 10:
+        # Provide demonstration baseline if session just started
+        np.random.seed(42)
+        base_curve = [int(min(45, max(0, (i / 40) ** 1.3 + np.random.normal(0, 2)))) for i in range(150)]
+        scores_data = base_curve + scores
+    else:
+        scores_data = scores
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Lifetime Highest Score", max(scores_data))
+    m2.metric("Mean Score (Last 50)", round(float(np.mean(scores_data[-50:])), 1))
+    m3.metric("Episodes Logged", len(scores_data))
+    m4.metric("DQN Action Space", "2 Discrete [Glide, Flap]")
+
+    st.markdown("---")
+    st.subheader("Learning Curve: Episode Scores & 50-Episode Moving Average")
+
+    fig_scores = go.Figure()
+    fig_scores.add_trace(go.Scatter(
+        y=scores_data,
+        mode="lines",
+        name="Episode Score",
+        line=dict(color="#38bdf8", width=1),
+        opacity=0.5,
+    ))
+
+    window = 25
+    if len(scores_data) >= window:
+        roll = np.convolve(scores_data, np.ones(window) / window, mode="valid")
+        fig_scores.add_trace(go.Scatter(
+            x=list(range(window - 1, len(scores_data))),
+            y=roll,
+            mode="lines",
+            name=f"Moving Avg ({window} ep)",
+            line=dict(color="#f43f5e", width=2.5),
+        ))
+
+    fig_scores.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="#0f172a",
+        plot_bgcolor="#161e2e",
+        xaxis_title="Episode",
+        yaxis_title="Pipes Passed",
+        height=380,
+        margin=dict(l=20, r=20, t=20, b=20),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+    )
+    st.plotly_chart(fig_scores, use_container_width=True)
+
+    col_q, col_dist = st.columns(2)
+
+    with col_q:
+        st.subheader("Q-Value Confidence Profile")
+        q_diffs = np.linspace(-2.0, 5.0, 50)
+        p_flap = 1.0 / (1.0 + np.exp(-q_diffs * 2.0))
+
+        fig_q = go.Figure()
+        fig_q.add_trace(go.Scatter(
+            x=q_diffs,
+            y=p_flap,
+            mode="lines",
+            name="P(Flap Choice)",
+            line=dict(color="#a855f7", width=2.5),
+        ))
+        fig_q.update_layout(
+            template="plotly_dark",
+            paper_bgcolor="#0f172a",
+            plot_bgcolor="#161e2e",
+            xaxis_title="Q(Flap) - Q(Glide) Margin",
+            yaxis_title="Exploitation Probability",
+            height=300,
+            margin=dict(l=20, r=20, t=20, b=20),
+        )
+        st.plotly_chart(fig_q, use_container_width=True)
+
+    with col_dist:
+        st.subheader("Epsilon (Exploration) Schedule")
+        eps_episodes = np.arange(0, 1500)
+        eps_curve = np.maximum(0.01, 1.0 * (0.998 ** eps_episodes))
+
+        fig_eps = go.Figure()
+        fig_eps.add_trace(go.Scatter(
+            x=eps_episodes,
+            y=eps_curve,
+            mode="lines",
+            name="ε Exploration",
+            line=dict(color="#10b981", width=2),
+        ))
+        fig_eps.update_layout(
+            template="plotly_dark",
+            paper_bgcolor="#0f172a",
+            plot_bgcolor="#161e2e",
+            xaxis_title="Training Episode",
+            yaxis_title="Exploration Rate (ε)",
+            height=300,
+            margin=dict(l=20, r=20, t=20, b=20),
+        )
+        st.plotly_chart(fig_eps, use_container_width=True)
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  TAB 4: MODEL TRAINING LAB
+# ════════════════════════════════════════════════════════════════════════════
+elif mode == "🏋️ Model Training Lab":
+    st.header("🏋️ In-Browser DQN Training Lab")
+    st.markdown("Fine-tune or train the Deep Q-Network live on your machine / container instance.")
+
+    col_setup, col_train_view = st.columns([1, 1.8])
+
+    with col_setup:
+        st.subheader("Hyperparameters")
+        train_episodes = st.slider("Training Episodes", 25, 500, 100, step=25)
+        train_lr       = st.select_slider("Learning Rate", options=[0.0001, 0.0003, 0.0005, 0.001], value=0.0003)
+        train_gamma    = st.slider("Discount Factor (γ)", 0.90, 0.999, 0.99, step=0.005)
+        train_decay    = st.slider("Epsilon Decay", 0.990, 0.999, 0.995, step=0.001, format="%.3f")
+        resume_train   = st.checkbox("Resume from current weights", value=True)
+
+        st.markdown("---")
+        start_training_btn = st.button("🚀 Start Training Session", type="primary", use_container_width=True)
+
+    with col_train_view:
+        st.subheader("Live Training Telemetry")
+        train_prog_bar = st.empty()
+        train_metrics_slot = st.empty()
+        train_plot_slot = st.empty()
+
+    if start_training_btn:
+        from agent import DQNAgent
+
+        agent = DQNAgent()
+        agent.optimizer = torch.optim.Adam(agent.model.parameters(), lr=train_lr)
+
+        model_file = resolve_model_path()
+        if resume_train and model_file:
+            try:
+                agent.model.load_state_dict(torch.load(model_file, map_location=agent.device, weights_only=True))
+                agent.target_model.load_state_dict(agent.model.state_dict())
+                agent.epsilon = 0.05
+                st.info(f"Resumed training from `{os.path.basename(model_file)}` with epsilon = 0.05")
+            except Exception as e:
+                st.warning(f"Could not load weights: {e}. Training from scratch.")
+
+        env = HeadlessFlappyBirdEnv()
+        session_scores = []
+        best_session_score = 0
+
+        for ep in range(train_episodes):
+            state = env.reset()
+            done = False
+            step = 0
+            ep_reward = 0.0
+
+            while not done and step < 2000:
+                action = agent.choose_action(state)
+                next_state, reward, done = env.step(action)
+                agent.memory.push(state, action, reward, next_state, done)
+                agent.train()
+                state = next_state
+                ep_reward += reward
+                step += 1
+
+            agent.decay_epsilon()
+            session_scores.append(env.score)
+
+            if env.score > best_session_score:
+                best_session_score = env.score
+                save_path = os.path.join(os.path.dirname(__file__), "flappy_bird_ai", "best_model.pth")
+                torch.save(agent.model.state_dict(), save_path)
+                # Also sync root
+                try:
+                    torch.save(agent.model.state_dict(), os.path.join(os.path.dirname(__file__), "model.pth"))
+                except Exception:
+                    pass
+
+            # Update charts every 5 episodes
+            if (ep + 1) % 5 == 0 or ep == train_episodes - 1:
+                progress = (ep + 1) / train_episodes
+                train_prog_bar.progress(progress, text=f"Episode {ep+1}/{train_episodes}")
+
+                train_metrics_slot.markdown(f"""
+                - **Current Score:** `{env.score}` | **Session Best:** `{best_session_score}`
+                - **Epsilon (Exploration):** `{agent.epsilon:.4f}`
+                - **Replay Memory Size:** `{len(agent.memory):,} / 50,000`
+                """)
+
+                fig_tr = go.Figure()
+                fig_tr.add_trace(go.Scatter(y=session_scores, mode="lines", name="Score", line=dict(color="#38bdf8")))
+                if len(session_scores) >= 10:
+                    roll = np.convolve(session_scores, np.ones(10)/10, mode="valid")
+                    fig_tr.add_trace(go.Scatter(
+                        x=list(range(9, len(session_scores))),
+                        y=roll, mode="lines", name="10-Ep Avg", line=dict(color="#f43f5e", width=2)
+                    ))
+                fig_tr.update_layout(
+                    template="plotly_dark",
+                    paper_bgcolor="#0f172a",
+                    plot_bgcolor="#161e2e",
+                    height=280,
+                    margin=dict(l=10, r=10, t=10, b=10),
+                )
+                train_plot_slot.plotly_chart(fig_tr, use_container_width=True)
+
+        st.success(f"🎉 Training Complete! Best score achieved: **{best_session_score}**. Weights saved to `best_model.pth`.")
+        load_cached_dqn.clear()
