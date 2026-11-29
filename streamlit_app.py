@@ -2,9 +2,11 @@
 streamlit_app.py - Flappy Bird AI Trainer — Streamlit Web App
 
 Runs a full DQN training session in-browser, renders every game frame
-as a PIL image (no pygame display window), and shows live training charts.
+as an inline Base64 image (fluid live animation without web image caching lag),
+and shows live training charts.
 """
 
+import base64
 import io
 import os
 import sys
@@ -29,41 +31,42 @@ st.set_page_config(
 # ════════════════════════════════════════════════════════════════════════════
 #  CONFIG  (mirrors flappy_bird_ai/config.py)
 # ════════════════════════════════════════════════════════════════════════════
-NUM_EPISODES     = 300
-MAX_STEPS        = 3000
-BATCH_SIZE       = 64
-LEARNING_RATE    = 0.0003
-GAMMA            = 0.99
+NUM_EPISODES       = 300
+MAX_STEPS          = 3000
+BATCH_SIZE         = 64
+LEARNING_RATE      = 0.0003
+GAMMA              = 0.99
 TARGET_UPDATE_FREQ = 500
-EPSILON_START    = 1.0
-EPSILON_MIN      = 0.01
-EPSILON_DECAY    = 0.995
-MEMORY_CAPACITY  = 50_000
-STATE_SIZE       = 6
-ACTION_SIZE      = 2
-HIDDEN_SIZE      = 128
-MULTI_PIPE       = True
-NUM_PIPES        = 2
-PIPE_SPACING     = 280
-REWARD_DEATH     = -1.0
-REWARD_PASS      = 1.0
-REWARD_ALIVE     = 0.01
-SCREEN_W         = 288
-SCREEN_H         = 512
-PIPE_GAP         = 160
-PIPE_WIDTH       = 52
-BIRD_X           = 50
-BIRD_RADIUS      = 13
-GROUND_H         = 90
-GRAVITY          = 0.5
-FLAP_STR         = -6.0
-PIPE_SPEED       = 3
+EPSILON_START      = 1.0
+EPSILON_MIN        = 0.01
+EPSILON_DECAY      = 0.995
+MEMORY_CAPACITY    = 50_000
+STATE_SIZE         = 6
+ACTION_SIZE        = 2
+HIDDEN_SIZE        = 128
+MULTI_PIPE         = True
+NUM_PIPES          = 2
+PIPE_SPACING       = 280
+REWARD_DEATH       = -1.0
+REWARD_PASS        = 1.0
+REWARD_ALIVE       = 0.01
+SCREEN_W           = 288
+SCREEN_H           = 512
+PIPE_GAP           = 160
+PIPE_WIDTH         = 52
+BIRD_X             = 50
+BIRD_RADIUS        = 13
+GROUND_H           = 90
+GRAVITY            = 0.5
+FLAP_STR           = -6.0
+PIPE_SPEED         = 3
+
 
 # ════════════════════════════════════════════════════════════════════════════
 #  NEURAL NETWORK
 # ════════════════════════════════════════════════════════════════════════════
 class DQN(nn.Module):
-    def __init__(self, state_size=STATE_SIZE, action_size=ACTION_SIZE, hidden_size=HIDDEN_SIZE):
+    def __init__(self, state_size: int = STATE_SIZE, action_size: int = ACTION_SIZE, hidden_size: int = HIDDEN_SIZE):
         super().__init__()
         self.network = nn.Sequential(
             nn.Linear(state_size, hidden_size),
@@ -73,7 +76,7 @@ class DQN(nn.Module):
             nn.Linear(hidden_size, action_size),
         )
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.network(x)
 
 
@@ -92,7 +95,7 @@ class ReplayMemory:
     def sample(self, batch_size: int) -> List[Experience]:
         return random.sample(self.memory, batch_size)
 
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self.memory)
 
 
@@ -158,7 +161,7 @@ class DQNAgent:
 
 
 # ════════════════════════════════════════════════════════════════════════════
-#  ENVIRONMENT  (headless — no pygame, renders to PIL Image)
+#  ENVIRONMENT  (headless — renders directly to PIL Image)
 # ════════════════════════════════════════════════════════════════════════════
 class Pipe:
     def __init__(self, x: float, gap_y: int):
@@ -168,19 +171,16 @@ class Pipe:
 
 
 class FlappyBirdEnv:
-    def __init__(self, seed=None):
-        self.rng     = random.Random(seed)
-        self.bird_y  = 0.0
+    def __init__(self, seed: Optional[int] = None):
+        self.rng      = random.Random(seed)
+        self.bird_y   = 0.0
         self.bird_vel = 0.0
-        self.score   = 0
+        self.score    = 0
         self.pipes: List[Pipe] = []
-        self._tick   = 0
-        self._base_x = 0
-
-        # Try to load sprites from flappy_bird_ai/assets
+        self._tick    = 0
+        self._base_x  = 0
         self._sprites = self._load_sprites()
 
-    # ── Sprite loading (graceful fallback to solid colors) ──────────────
     def _load_sprites(self):
         base = os.path.join(os.path.dirname(__file__), "flappy_bird_ai", "assets", "sprites")
         def load(name):
@@ -198,7 +198,6 @@ class FlappyBirdEnv:
             load("bluebird-midflap.png"),
             load("bluebird-downflap.png"),
         ]
-        # Pre-scale heavy assets once
         if s["bg"]:
             s["bg"] = s["bg"].resize((SCREEN_W, SCREEN_H), Image.LANCZOS)
         if s["base"]:
@@ -207,13 +206,9 @@ class FlappyBirdEnv:
             s["pipe"]      = s["pipe"].resize((PIPE_WIDTH, 500), Image.LANCZOS)
             s["pipe_flip"] = s["pipe"].transpose(Image.FLIP_TOP_BOTTOM)
         birds_ok = [b for b in s["bird"] if b is not None]
-        if birds_ok:
-            s["bird_frames"] = birds_ok
-        else:
-            s["bird_frames"] = []
+        s["bird_frames"] = birds_ok if birds_ok else []
         return s
 
-    # ── RL interface ─────────────────────────────────────────────────────
     def reset(self) -> np.ndarray:
         self.bird_y   = SCREEN_H / 2
         self.bird_vel = 0.0
@@ -304,9 +299,8 @@ class FlappyBirdEnv:
             (bot - self.bird_y) / SCREEN_H,
         ], dtype=np.float32)
 
-    # ── PIL-based rendering ──────────────────────────────────────────────
     def render_pil(self) -> Image.Image:
-        """Render the current frame as a PIL Image (no pygame needed)."""
+        """Render the current frame as a PIL Image."""
         s   = self._sprites
         img = Image.new("RGB", (SCREEN_W, SCREEN_H))
 
@@ -324,9 +318,10 @@ class FlappyBirdEnv:
             top = p.gap_y - PIPE_GAP // 2
             bot = p.gap_y + PIPE_GAP // 2
             if s.get("pipe_flip") and s.get("pipe"):
-                top_patch = s["pipe_flip"].crop((0, 500 - top, PIPE_WIDTH, 500))
-                img.paste(top_patch, (px, 0), mask=top_patch.split()[3])
-                img.paste(s["pipe"],  (px, bot), mask=s["pipe"].split()[3])
+                top_crop_h = max(1, min(500, top))
+                top_patch = s["pipe_flip"].crop((0, 500 - top_crop_h, PIPE_WIDTH, 500))
+                img.paste(top_patch, (px, top - top_crop_h), mask=top_patch.split()[3])
+                img.paste(s["pipe"], (px, bot), mask=s["pipe"].split()[3])
             else:
                 draw = ImageDraw.Draw(img)
                 draw.rectangle([px, 0, px + PIPE_WIDTH, top], fill=(115, 181, 54))
@@ -375,26 +370,71 @@ class FlappyBirdEnv:
 
 
 # ════════════════════════════════════════════════════════════════════════════
-#  STREAMLIT  UI
+#  INLINE BASE64 HTML RENDERER  (Eliminates Streamlit image caching/lag)
 # ════════════════════════════════════════════════════════════════════════════
-MODEL_PATH = os.path.join(os.path.dirname(__file__), "flappy_bird_ai", "model.pth")
+def frame_to_b64_html(
+    frame: Image.Image,
+    score: int = 0,
+    game: int = 1,
+    total_games: int = 1,
+    action: int = 0,
+    caption: str = "",
+) -> str:
+    """Encode PIL image as base64 JPEG embedded directly in HTML to ensure instantaneous DOM repaint."""
+    buf = io.BytesIO()
+    frame.save(buf, format="JPEG", quality=85)
+    b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+    action_text = "🚀 FLAP" if action == 1 else "🪂 GLIDE"
+    action_bg   = "#2563eb" if action == 1 else "#4b5563"
+
+    footer = ""
+    if total_games > 0:
+        footer = f"""
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 10px; color: #f3f4f6; font-size: 14px; font-weight: 600; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">
+            <span>Game: <b style="color: #60a5fa;">{game}/{total_games}</b></span>
+            <span>Score: <b style="color: #4ade80; font-size: 20px;">{score}</b></span>
+            <span style="background: {action_bg}; color: white; padding: 3px 10px; border-radius: 9999px; font-size: 12px; letter-spacing: 0.5px;">{action_text}</span>
+        </div>
+        """
+    elif caption:
+        footer = f"""
+        <div style="margin-top: 8px; color: #9ca3af; font-size: 13px; text-align: center; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">
+            {caption}
+        </div>
+        """
+
+    return f"""
+    <div style="display: inline-block; background: #161b26; padding: 14px; border-radius: 14px; border: 1px solid #30363d; box-shadow: 0 10px 25px rgba(0,0,0,0.6);">
+        <img src="data:image/jpeg;base64,{b64}" width="{SCREEN_W}" height="{SCREEN_H}" style="display: block; border-radius: 8px;" />
+        {footer}
+    </div>
+    """
 
 
-def model_exists() -> bool:
-    return os.path.exists(MODEL_PATH)
+# ════════════════════════════════════════════════════════════════════════════
+#  MODEL PATH RESOLVER
+# ════════════════════════════════════════════════════════════════════════════
+def get_model_path() -> Optional[str]:
+    candidates = [
+        os.path.join(os.path.dirname(__file__), "flappy_bird_ai", "best_model.pth"),
+        os.path.join(os.path.dirname(__file__), "flappy_bird_ai", "model.pth"),
+        os.path.join(os.path.dirname(__file__), "model.pth"),
+    ]
+    for c in candidates:
+        if os.path.exists(c):
+            return c
+    return None
 
 
 # ── Persistent session state ─────────────────────────────────────────────
-if "scores"           not in st.session_state: st.session_state.scores       = []
-if "best_score"       not in st.session_state: st.session_state.best_score   = 0
-if "training_done"    not in st.session_state: st.session_state.training_done = False
-if "agent"            not in st.session_state: st.session_state.agent        = None
-if "watch_running"    not in st.session_state: st.session_state.watch_running = False
+if "scores"        not in st.session_state: st.session_state.scores        = []
+if "best_score"    not in st.session_state: st.session_state.best_score    = 0
+if "stop_watch"    not in st.session_state: st.session_state.stop_watch    = False
 
 
 # ── Title ────────────────────────────────────────────────────────────────
 st.title("🐦 Flappy Bird — AI Trainer")
-st.caption("Deep Q-Learning agent trained entirely in the browser via Streamlit")
+st.caption("Deep Q-Learning agent trained in Python & rendered live in Streamlit")
 
 tab_train, tab_watch, tab_about = st.tabs(["🏋️ Train", "👁️ Watch AI Play", "ℹ️ About"])
 
@@ -407,14 +447,13 @@ with tab_train:
 
     with col_ctrl:
         st.subheader("⚙️ Training Settings")
-        episodes  = st.slider("Episodes", 50, 1000, NUM_EPISODES, step=50)
-        eps_decay = st.slider("Epsilon Decay", 0.990, 0.999, EPSILON_DECAY, step=0.001, format="%.3f")
-        render_every = st.slider("Render game preview every N episodes", 10, 100, 25, step=5)
-        resume    = st.checkbox("Resume from saved model", value=False)
+        episodes     = st.slider("Episodes", 50, 1000, NUM_EPISODES, step=50)
+        eps_decay    = st.slider("Epsilon Decay", 0.990, 0.999, EPSILON_DECAY, step=0.001, format="%.3f")
+        render_every = st.slider("Render preview every N episodes", 5, 50, 15, step=5)
+        resume       = st.checkbox("Resume from existing model", value=False)
 
         st.divider()
         start_btn = st.button("🚀 Start Training", type="primary", use_container_width=True)
-        stop_flag = st.empty()   # will hold "Stop" button once training starts
 
     with col_chart:
         st.subheader("📈 Live Training Progress")
@@ -423,26 +462,25 @@ with tab_train:
         preview_placeholder = st.empty()
 
     if start_btn:
-        # ── Setup ──────────────────────────────────────────────────────
         agent = DQNAgent()
         agent.epsilon = EPSILON_START
 
-        if resume and model_exists():
+        saved_path = get_model_path()
+        if resume and saved_path:
             try:
-                agent.load(MODEL_PATH)
+                agent.load(saved_path)
                 agent.epsilon = EPSILON_MIN
-                st.success("Resumed from saved model.")
+                st.success(f"Resumed from '{os.path.basename(saved_path)}'.")
             except Exception as e:
                 st.warning(f"Could not load model: {e}. Starting fresh.")
 
         env    = FlappyBirdEnv()
         scores: List[int] = []
         best   = 0
-        st.session_state.training_done = False
 
-        progress_bar = st.progress(0, text="Starting…")
+        progress_bar = st.progress(0, text="Training started…")
+        save_target = os.path.join(os.path.dirname(__file__), "flappy_bird_ai", "model.pth")
 
-        # ── Episode loop ───────────────────────────────────────────────
         for ep in range(episodes):
             state = env.reset()
             done  = False
@@ -457,30 +495,35 @@ with tab_train:
                 state = next_state
                 step += 1
 
-                # Show a preview frame mid-episode
-                if render_this and step % 10 == 0:
+                if render_this and step % 15 == 0:
                     frame = env.render_pil()
-                    buf   = io.BytesIO()
-                    frame.save(buf, format="PNG")
-                    preview_placeholder.image(
-                        buf.getvalue(),
-                        caption=f"Episode {ep} | Step {step}",
-                        width=SCREEN_W,
+                    preview_placeholder.markdown(
+                        frame_to_b64_html(
+                            frame,
+                            score=env.score,
+                            total_games=0,
+                            caption=f"Episode {ep+1}/{episodes} | Step {step} | Score: {env.score}",
+                        ),
+                        unsafe_allow_html=True,
                     )
 
             agent.decay_epsilon()
             scores.append(env.score)
             if env.score > best:
                 best = env.score
-                agent.save(MODEL_PATH)
+                agent.save(save_target)
+                root_target = os.path.join(os.path.dirname(__file__), "model.pth")
+                try:
+                    agent.save(root_target)
+                except Exception:
+                    pass
 
-            # Update live chart every 5 episodes
             if ep % 5 == 0 or ep == episodes - 1:
                 import plotly.graph_objects as go
                 fig = go.Figure()
                 fig.add_trace(go.Scatter(
                     y=scores, mode="lines",
-                    line=dict(color="#4287f5", width=1.5),
+                    line=dict(color="#3b82f6", width=1.5),
                     name="Score",
                 ))
                 window = 20
@@ -489,7 +532,7 @@ with tab_train:
                     fig.add_trace(go.Scatter(
                         x=list(range(window-1, len(scores))),
                         y=roll, mode="lines",
-                        line=dict(color="#f54242", width=2),
+                        line=dict(color="#ef4444", width=2),
                         name=f"Avg {window}",
                     ))
                 fig.update_layout(
@@ -506,19 +549,16 @@ with tab_train:
                     f"**Episode:** {ep+1}/{episodes} &nbsp;|&nbsp; "
                     f"**Score:** {env.score} &nbsp;|&nbsp; "
                     f"**Best:** {best} &nbsp;|&nbsp; "
-                    f"**Avg(last 100):** {np.mean(last_100):.1f} &nbsp;|&nbsp; "
+                    f"**Avg(100):** {np.mean(last_100):.1f} &nbsp;|&nbsp; "
                     f"**ε:** {agent.epsilon:.3f}"
                 )
 
             progress_bar.progress((ep + 1) / episodes, text=f"Episode {ep+1}/{episodes}")
 
-        # ── Done ───────────────────────────────────────────────────────
         progress_bar.empty()
         st.success(f"✅ Training complete! Best score: **{best}** | Model saved.")
-        st.session_state.scores       = scores
-        st.session_state.best_score   = best
-        st.session_state.training_done = True
-        st.session_state.agent        = agent
+        st.session_state.scores     = scores
+        st.session_state.best_score = best
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -527,25 +567,49 @@ with tab_train:
 with tab_watch:
     st.subheader("👁️ Watch the Trained AI Play")
 
-    if not model_exists():
-        st.warning("No trained model found. Train the agent first (Train tab).")
+    model_file = get_model_path()
+    if not model_file:
+        st.warning("No trained model found. Train the agent first in the Train tab.")
     else:
-        col_a, col_b = st.columns([1, 2])
-        with col_a:
-            games      = st.slider("Number of games to watch", 1, 20, 5)
-            speed_mult = st.select_slider("Playback speed", options=["Slow", "Normal", "Fast"], value="Normal")
-            delay_map  = {"Slow": 0.05, "Normal": 0.02, "Fast": 0.005}
-            frame_delay = delay_map[speed_mult]
-            watch_btn  = st.button("▶️ Watch AI Play", type="primary", use_container_width=True)
+        col_ctrl, col_view = st.columns([1, 2])
 
-        with col_b:
-            frame_slot  = st.empty()
-            info_slot   = st.empty()
+        with col_ctrl:
+            games       = st.slider("Number of games to watch", 1, 20, 5)
+            speed_mult  = st.select_slider("Playback speed", options=["Slow", "Normal", "Fast"], value="Normal")
+            delay_map   = {"Slow": 0.05, "Normal": 0.033, "Fast": 0.015}
+            frame_delay = delay_map[speed_mult]
+
+            st.write("")
+            btn_col1, btn_col2 = st.columns(2)
+            with btn_col1:
+                watch_btn = st.button("▶️ Play", type="primary", use_container_width=True)
+            with btn_col2:
+                stop_btn = st.button("⏹️ Stop", use_container_width=True)
+
+            if stop_btn:
+                st.session_state.stop_watch = True
+
+            st.caption(f"📁 Loaded model: `{os.path.basename(model_file)}`")
+
+        with col_view:
+            frame_slot   = st.empty()
+            summary_slot = st.empty()
+
+        if not watch_btn:
+            # Show initial frame preview so user doesn't see a blank box
+            initial_env = FlappyBirdEnv()
+            initial_env.reset()
+            initial_frame = initial_env.render_pil()
+            frame_slot.markdown(
+                frame_to_b64_html(initial_frame, score=0, game=1, total_games=games, action=0),
+                unsafe_allow_html=True,
+            )
 
         if watch_btn:
+            st.session_state.stop_watch = False
             agent = DQNAgent()
             try:
-                agent.load(MODEL_PATH)
+                agent.load(model_file)
             except Exception as e:
                 st.error(f"Failed to load model: {e}")
                 st.stop()
@@ -555,23 +619,41 @@ with tab_watch:
             env = FlappyBirdEnv()
 
             game_scores = []
-            for g in range(games):
+            for g in range(1, games + 1):
+                if st.session_state.get("stop_watch", False):
+                    summary_slot.info("Playback stopped by user.")
+                    break
+
                 state = env.reset()
                 done  = False
+                step  = 0
+
                 while not done:
+                    if st.session_state.get("stop_watch", False):
+                        break
+
                     action = agent.choose_action(state)
                     state, _, done = env.step(action)
                     frame = env.render_pil()
-                    buf   = io.BytesIO()
-                    frame.save(buf, format="PNG")
-                    frame_slot.image(buf.getvalue(), caption=f"Game {g+1} | Score: {env.score}", width=SCREEN_W)
-                    info_slot.markdown(f"**Game {g+1}/{games}** — pipes passed: **{env.score}**")
+
+                    html = frame_to_b64_html(
+                        frame,
+                        score=env.score,
+                        game=g,
+                        total_games=games,
+                        action=action,
+                    )
+                    frame_slot.markdown(html, unsafe_allow_html=True)
+                    step += 1
                     time.sleep(frame_delay)
 
                 game_scores.append(env.score)
-                time.sleep(0.3)
+                time.sleep(0.4)
 
-            st.success(f"Finished {games} games. Scores: {game_scores} | Best: {max(game_scores)}")
+            if game_scores:
+                summary_slot.success(
+                    f"🎉 Finished {len(game_scores)} game(s)! Scores: {game_scores} | Best score: **{max(game_scores)}**"
+                )
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -585,11 +667,11 @@ This app trains a **Deep Q-Network (DQN)** agent to play **Flappy Bird** entirel
 ### How DQN Works
 | Component | Role |
 |---|---|
-| **Q-Network** | Maps game state → expected reward for each action |
-| **Replay Memory** | Stores past experiences; random sampling breaks correlation |
-| **Target Network** | Frozen copy of Q-Network; updated every N steps for stability |
-| **ε-greedy Policy** | Starts exploring randomly, shifts to exploiting learned values |
-| **Bellman Equation** | `Q(s,a) = r + γ · max Q(s', a')` — the core learning signal |
+| **Q-Network** | Maps 6-feature game state → expected reward for each action |
+| **Replay Memory** | Stores past transitions (50k capacity); random sampling removes temporal correlation |
+| **Target Network** | Stable periodic target copy synced every 500 steps |
+| **ε-greedy Policy** | Balances exploration (random flap) and exploitation (learned policy) |
+| **Bellman Equation** | `Q(s, a) = r + γ · max Q(s', a')` minimizes Huber loss with Adam |
 
 ### State Vector (6 features)
 ```
@@ -597,27 +679,25 @@ This app trains a **Deep Q-Network (DQN)** agent to play **Flappy Bird** entirel
 ```
 
 ### Tech Stack
-- **PyTorch** — neural network & training
-- **Streamlit** — web UI & live visualizations
-- **Plotly** — interactive training charts
-- **PIL / Pillow** — headless frame rendering (no pygame needed)
-
-### Model
-The trained model is saved as `flappy_bird_ai/model.pth` and loaded for inference on the **Watch** tab.
+- **PyTorch** — neural network training & inference
+- **Streamlit** — interactive dashboard
+- **Plotly** — training performance charts
+- **PIL / Pillow** — headless sprite and game physics rendering
+- **Base64 Data URIs** — instant synchronous DOM animation without HTTP lag
 """)
 
     if st.session_state.scores:
-        st.subheader("📊 Last Training Run")
+        st.subheader("📊 Latest Training Run")
         import plotly.graph_objects as go
         s = st.session_state.scores
         fig = go.Figure()
-        fig.add_trace(go.Scatter(y=s, mode="lines", name="Score", line=dict(color="#4287f5")))
+        fig.add_trace(go.Scatter(y=s, mode="lines", name="Score", line=dict(color="#3b82f6")))
         window = 50
         if len(s) >= window:
             roll = np.convolve(s, np.ones(window)/window, mode="valid")
             fig.add_trace(go.Scatter(
                 x=list(range(window-1, len(s))), y=roll,
-                mode="lines", name="Avg 50", line=dict(color="#f54242", width=2),
+                mode="lines", name="Avg 50", line=dict(color="#ef4444", width=2),
             ))
         fig.update_layout(xaxis_title="Episode", yaxis_title="Pipes Passed", height=350)
         st.plotly_chart(fig, use_container_width=True)
